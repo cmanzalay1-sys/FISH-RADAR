@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Camera Fish Radar</title>
+    <style>
+        * { box-sizing: border-box; user-select: none; }
+        body {
+            background: #050f14; min-height: 100vh; margin: 0;
+            display: flex; justify-content: center; align-items: center;
+            font-family: 'Segoe UI', Roboto, system-ui, sans-serif;
+            color: #a0e0ff;
+        }
+        .app-container {
+            display: flex; gap: 20px; flex-wrap: wrap; justify-content: center;
+        }
+        .radar-wrap {
+            background: #081e26; padding: 16px;
+            border-radius: 50% 50% 24px 24px;
+            box-shadow: 0 20px 40px rgba(0,0,0,.9), inset 0 0 40px #0a3a48;
+            border: 2px solid #2a7a8c;
+        }
+        canvas { 
+            display: block; width: 560px; height: 560px; border-radius: 50%;
+            box-shadow: 0 0 50px #0f6f8f, 0 0 15px #4ad0ff inset; 
+            background: #041217; 
+        }
+        .side-panel {
+            display: flex; flex-direction: column; gap: 12px;
+            width: 300px;
+        }
+        .video-wrap {
+            background: #081e26; padding: 10px; border-radius: 16px;
+            border: 2px solid #2a7a8c;
+        }
+        video {
+            display: block; width: 100%; height: 200px;
+            border-radius: 8px; background: #000;
+            transform: scaleX(-1); /* Mirror effect */
+            object-fit: cover;
+        }
+        .btn {
+            background: #0a2e3c; border: 1px solid #2f8faa; color: #b3f0ff;
+            font-size: 14px; padding: 12px; border-radius: 8px; cursor: pointer;
+            font-weight: bold; letter-spacing: .5px; transition: all .2s;
+        }
+        .btn:hover { background: #176b80; color: #fff; box-shadow: 0 0 18px #2fbfdf; }
+        .btn:disabled { opacity: .5; cursor: not-allowed; }
+        .stats {
+            background: #0b2f3a; padding: 16px; border-radius: 12px;
+            border: 1px solid #1f6f82; display: flex; flex-direction: column; gap: 10px;
+        }
+        .stat-row { display: flex; justify-content: space-between; font-size: 14px; }
+        .stat-row b { color: #f0f9ff; text-shadow: 0 0 8px #00ccff; }
+        .status-msg { font-size: 12px; color: #7fc8dc; min-height: 36px; }
+    </style>
+</head>
+<body>
+
+<div class="app-container">
+    <div class="radar-wrap">
+        <canvas id="radar" width="560" height="560"></canvas>
+    </div>
+    
+    <div class="side-panel">
+        <div class="video-wrap">
+            <video id="cam" autoplay playsinline muted></video>
+        </div>
+        
+        <div class="stats">
+            <div class="stat-row"><span>🐟 Fish Detected:</span> <b id="fishCount">0</b></div>
+            <div class="stat-row"><span>📏 Nearest Range:</span> <b id="nearRange">—</b></div>
+            <div class="stat-row"><span>📡 Sensor:</span> <b id="sensorStatus">Offline</b></div>
+            <div class="status-msg" id="statusMsg">Click "Start Radar" and allow camera access to begin detecting real fish.</div>
+        </div>
+        
+        <button class="btn" id="startBtn">▶ Start Real Fish Radar</button>
+        <button class="btn" id="stopBtn" disabled>■ Stop</button>
+    </div>
+</div>
+
+<!-- Load TensorFlow.js and the Pre-trained Object Detection Model -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+
+<script>
+    (function() {
+        const canvas = document.getElementById('radar');
+        const ctx = canvas.getContext('2d');
+        const video = document.getElementById('cam');
+        
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusMsg = document.getElementById('statusMsg');
+        const sensorStatus = document.getElementById('sensorStatus');
+        const fishCountEl = document.getElementById('fishCount');
+        const nearRangeEl = document.getElementById('nearRange');
+
+        const W = canvas.width, H = canvas.height;
+        const CX = W / 2, CY = H / 2;
+        const MAX_R = 250;
+
+        let model = null;
+        let stream = null;
+        let running = false;
+        let sweep = 0;
+        let rafId = null;
+        let fish = []; // Holds real detection data
+
+        // 1. Camera Initialization
+        async function startCamera() {
+            try {
+                statusMsg.innerText = "Requesting camera permission...";
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment', width: 640, height: 480 },
+                    audio: false
+                });
+                video.srcObject = stream;
+                await video.play();
+                statusMsg.innerText = "Camera connected. Loading AI model...";
+            } catch (err) {
+                // This explicitly catches the NotAllowedError
+                if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+                    statusMsg.innerHTML = "<span style='color:#ff6b6b'>Permission Denied!</span> You must click 'Allow' on the browser popup, or check your site settings.";
+                } else if (err.name === 'NotFoundError') {
+                    statusMsg.innerHTML = "<span style='color:#ff6b6b'>No camera found!</span> Please connect a webcam.";
+                } else {
+                    statusMsg.innerHTML = `<span style='color:#ff6b6b'>Error:</span> ${err.message}<br><i>(Note: Camera requires HTTPS or localhost)</i>`;
+                }
+                throw err;
+            }
+        }
+
+        // 2. Load AI Model
+        async function loadModel() {
+            if (model) return model;
+            statusMsg.innerText = "Downloading AI model (this may take a few seconds)...";
+            model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+            statusMsg.innerText = "AI Model loaded. Scanning for fish...";
+            return model;
+        }
+
+        // 3. Map Camera Detections to Radar Coordinates
+        function processDetections(detections) {
+            const vw = video.videoWidth || 640;
+            const vh = video.videoHeight || 480;
+            const newFish = [];
+
+            for (let d of detections) {
+                // We only want 'fish' (COCO-SSD class)
+                if (d.class.toLowerCase() !== 'fish') continue;
+
+                const [bx, by, bw, bh] = d.bbox;
+                const cx = bx + bw / 2;
+                const cy = by + bh / 2;
+
+                // Convert camera X (left/right) to Radar Angle
+                const bearing = ((cx / vw) - 0.5) * Math.PI * 0.9; // +/- 80 degrees
+
+                // Convert bounding box size to distance (bigger box = closer)
+                const closeness = Math.min(1, Math.max(0.15, bh / vh));
+                const rNorm = 1 - closeness; 
+                const radius = 30 + rNorm * (MAX_R - 40);
+
+                // Convert to Canvas X/Y
+                const rx = CX + Math.sin(bearing) * radius;
+                const ry = CY - Math.cos(bearing) * radius;
+
+                newFish.push({
+                    x: rx, 
+                    y: ry, 
+                    score: d.score, 
+                    size: 3 + closeness * 4,
+                    depth: (radius / MAX_R) * 30 // Simulated depth meter based on distance
+                });
+            }
+
+            fish = newFish;
+            fishCountEl.innerText = fish.length;
+            
+            if (fish.length > 0) {
+                const nearest = Math.min(...fish.map(f => f.depth));
+                nearRangeEl.innerText = nearest.toFixed(1) + ' m';
+            } else {
+                nearRangeEl.innerText = '—';
+            }
+        }
+
+        // 4. AI Detection Loop (Runs ~8 times a second)
+        async function detectLoop() {
+            if (!running) return;
+            
+            if (video.readyState >= 2 && model) {
+                try {
+                    // Run the model on the video frame
+                    const detections = await model.detect(video, 10, 0.4);
+                    processDetections(detections);
+                } catch (e) {
+                    console.warn("Detection error:", e);
+                }
+            }
+            setTimeout(detectLoop, 120);
+        }
+
+        // 5. Radar Render Loop (Runs at 60fps)
+        function drawRadar() {
+            if (!running) return;
+
+            sweep += 0.02;
+            if (sweep > Math.PI * 2) sweep -= Math.PI * 2;
+
+            ctx.clearRect(0, 0, W, H);
+
+            // Base
+            const g = ctx.createRadialGradient(CX, CY, 10, CX, CY, MAX_R + 30);
+            g.addColorStop(0, '#0a2a33'); g.addColorStop(.7, '#04191f'); g.addColorStop(1, '#010a0e');
+            ctx.beginPath(); ctx.arc(CX, CY, MAX_R + 18, 0, Math.PI * 2);
+            ctx.fillStyle = g; ctx.fill();
+
+            // Rings
+            for (let i = 1; i <= 5; i++) {
+                const r = (MAX_R / 5) * i;
+                ctx.beginPath(); ctx.arc(CX, CY, r, 0, Math.PI * 2);
+                ctx.strokeStyle = i === 5 ? '#2f8a9c' : '#1a5563';
+                ctx.lineWidth = i === 5 ? 2 : 1; ctx.stroke();
+            }
+
+            // Sweep Beam
+            ctx.save();
+            ctx.translate(CX, CY);
+            ctx.rotate(sweep);
+            const sweepGrad = ctx.createLinearGradient(0, 0, MAX_R, 0);
+            sweepGrad.addColorStop(0, 'rgba(90,220,255,0)');
+            sweepGrad.addColorStop(.6, 'rgba(50,200,250,.35)');
+            sweepGrad.addColorStop(1, 'rgba(120,240,255,.95)');
+            ctx.beginPath(); ctx.moveTo(0, 0);
+            ctx.arc(0, 0, MAX_R, -0.10, 0.03); ctx.closePath();
+            ctx.fillStyle = sweepGrad; ctx.shadowBlur = 26; ctx.shadowColor = '#3fb0df'; ctx.fill();
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(MAX_R, 0);
+            ctx.strokeStyle = '#c0f2ff'; ctx.lineWidth = 2.5; ctx.shadowBlur = 24; ctx.stroke();
+            ctx.restore();
+
+            // Draw Fish (Real detections)
+            const sweepNorm = ((sweep % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+            for (const f of fish) {
+                const dx = f.x - CX, dy = f.y - CY;
+                let a = Math.atan2(dy, dx); if (a < 0) a += Math.PI * 2;
+                let d = Math.abs(a - sweepNorm); if (d > Math.PI) d = Math.PI * 2 - d;
+                
+                // Sonar echo brightness
+                const echo = d < 0.25 ? 1.0 : d < 0.9 ? 0.5 * (1 - (d - 0.25) / 0.65) : 0.15;
+                const s = f.size * (0.8 + 0.35 * echo);
+
+                ctx.shadowBlur = 20 * echo;
+                ctx.shadowColor = `rgba(80,230,255,${echo})`;
+
+                ctx.beginPath(); ctx.arc(f.x, f.y, s + 4, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(110,220,255,${echo * 0.25})`; ctx.fill();
+
+                ctx.beginPath(); ctx.arc(f.x, f.y, s, 0, Math.PI * 2);
+                ctx.fillStyle = `rgb(${120 + 60 * echo}, ${210 + 40 * echo}, 255)`; ctx.fill();
+
+                ctx.beginPath(); ctx.arc(f.x, f.y, s * 0.45, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(255,255,255,${0.85 * echo})`; ctx.fill();
+            }
+            
+            ctx.shadowBlur = 0;
+            ctx.beginPath(); ctx.arc(CX, CY, MAX_R + 6, 0, Math.PI * 2);
+            ctx.strokeStyle = '#2f8fa8'; ctx.lineWidth = 2.5; ctx.stroke();
+
+            rafId = requestAnimationFrame(drawRadar);
+        }
+
+        // 6. Controls
+        async function start() {
+            startBtn.disabled = true;
+            sensorStatus.innerText = "Starting...";
+            
+            try {
+                await startCamera();
+                await loadModel();
+                
+                running = true;
+                stopBtn.disabled = false;
+                sensorStatus.innerText = "Active (Scanning)";
+                sensorStatus.style.color = "#4ade80";
+                
+                detectLoop();
+                drawRadar();
+            } catch (err) {
+                startBtn.disabled = false;
+                sensorStatus.innerText = "Offline";
+                sensorStatus.style.color = "#a0e0ff";
+            }
+        }
+
+        function stop() {
+            running = false;
+            stopBtn.disabled = true;
+            startBtn.disabled = false;
+            sensorStatus.innerText = "Offline";
+            sensorStatus.style.color = "#a0e0ff";
+            statusMsg.innerText = "Radar stopped.";
+            
+            cancelAnimationFrame(rafId);
+            if (stream) {
+                stream.getTracks().forEach(t => t.stop());
+                stream = null;
+            }
+            video.srcObject = null;
+            fish = [];
+            fishCountEl.innerText = '0';
+            nearRangeEl.innerText = '—';
+            
+            // Clear canvas
+            ctx.clearRect(0, 0, W, H);
+        }
+
+        startBtn.addEventListener('click', start);
+        stopBtn.addEventListener('click', stop);
+    })();
+</script>
+</body>
+</html>
